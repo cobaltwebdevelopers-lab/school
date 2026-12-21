@@ -69,7 +69,11 @@ function BursarDashboard() {
     setStudents(s);
     setFeeTiers(t);
     setBalances(b);
-    setParentPhoneMap(new Map(phones.map((ph) => [ph.phone, ph.studentId])));
+    // A phone shared by siblings can't identify a child, so leave it out.
+    const shared = new Set(
+      phones.filter((a) => phones.some((b) => b.phone === a.phone && b.studentId !== a.studentId)).map((a) => a.phone),
+    );
+    setParentPhoneMap(new Map(phones.filter((ph) => !shared.has(ph.phone)).map((ph) => [ph.phone, ph.studentId])));
     setPayments(p);
     setLoading(false);
   }, [currentTerm]);

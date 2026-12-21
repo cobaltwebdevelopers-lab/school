@@ -60,8 +60,8 @@ function normalizePhone(phone: string): string {
 
 /**
  * Attempts to reconcile an incoming payment to a student, in priority order:
- *   1. Known parent phone mapping (instant, high confidence)
- *   2. Fuzzy admission-number extraction from the account reference text
+ *   1. Admission number extracted from the account reference text
+ *   2. Known parent phone mapping, if it points to one child
  *
  * `knownPhoneMap` maps a normalized phone number to a student id, sourced from
  * the parent_phones table (phones the bursar has previously confirmed).
@@ -72,15 +72,11 @@ export function matchPayment(
   students: Student[],
   knownPhoneMap: Map<string, string>,
 ): MatchResult {
-  // 1. Phone mapping — instant, no need to look at the messy text at all.
   const normalizedSender = normalizePhone(senderPhone);
-  const mappedStudentId = knownPhoneMap.get(normalizedSender);
-  if (mappedStudentId) {
-    const student = students.find((s) => s.id === mappedStudentId) ?? null;
-    if (student) {
-      return { student, method: 'phone', confidence: 'high', candidates: [], ambiguous: false };
-    }
-  }
+  const phoneStudent = students.find((s) => s.id === knownPhoneMap.get(normalizedSender)) ?? null;
+  const byPhone: MatchResult | null = phoneStudent
+    ? { student: phoneStudent, method: 'phone', confidence: 'high', candidates: [], ambiguous: false }
+    : null;
 
   // 2. Fuzzy match against admission numbers extracted from the account ref.
   const candidates = extractAdmissionCandidates(accountRef);
@@ -91,6 +87,7 @@ export function matchPayment(
     .filter((m): m is { candidate: AdmissionCandidate; student: Student } => !!m.student);
 
   if (matchedStudents.length === 0) {
+    if (byPhone) return byPhone;
     return { student: null, method: 'none', confidence: 'none', candidates, ambiguous: false };
   }
 
@@ -100,6 +97,7 @@ export function matchPayment(
 
   const uniqueStudents = new Set(pool.map((m) => m.student.id));
   if (uniqueStudents.size > 1) {
+    if (byPhone && uniqueStudents.has(byPhone.student!.id)) return byPhone;
     // Multiple different students plausibly match — needs a human to pick.
     return {
       student: null,

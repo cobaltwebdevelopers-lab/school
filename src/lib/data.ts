@@ -149,99 +149,38 @@ export async function fetchPayments(): Promise<PaybillPayment[]> {
   }));
 }
 
-/** Normalizes a phone to its last 9 digits, matching the logic in admissionMatcher.ts. */
-function normalizePhone(phone: string): string {
-  return phone.replace(/\D/g, '').slice(-9);
-}
-
-/**
- * Confirms a match: updates the payment row, records the tiered allocation,
- * and — if this is the first time this phone has been linked — saves the
- * phone→student mapping so future payments from the same number auto-reconcile.
- */
+/** Applies a payment to a student's balances. The database does it all in one transaction. */
 export async function confirmMatch(
   paymentId: string,
   studentId: string,
-  senderPhone: string,
+  _senderPhone: string,
   method: MatchMethod,
   term: string,
-  allocations: AllocationLine[],
+  _allocations: AllocationLine[],
 ) {
-  const { error: paymentError } = await supabase
-    .from('payments')
-    .update({ status: 'matched', matched_student_id: studentId, match_method: method })
-    .eq('id', paymentId);
-  if (paymentError) throw paymentError;
-
-  if (allocations.length > 0) {
-    const rows = allocations.map((a) => ({
-      payment_id: paymentId,
-      student_id: studentId,
-      fee_tier_id: a.feeTierId,
-      term,
-      amount: a.amount,
-    }));
-    const { error: allocError } = await supabase.from('payment_allocations').insert(rows);
-    if (allocError) throw allocError;
-
-    for (const a of allocations) {
-      const { data: balance } = await supabase
-        .from('student_fee_balances')
-        .select('id, amount_paid')
-        .eq('student_id', studentId)
-        .eq('fee_tier_id', a.feeTierId)
-        .eq('term', term)
-        .maybeSingle();
-      if (balance) {
-        await supabase
-          .from('student_fee_balances')
-          .update({ amount_paid: Number(balance.amount_paid) + a.amount })
-          .eq('id', balance.id);
-      }
-    }
-  }
-
-  // Save the phone -> student mapping so next time this parent pays, it's instant.
-  // Skip this for cash payments or anything without a real phone number.
-  const normalized = normalizePhone(senderPhone);
-  if (normalized.length >= 9) {
-    const { data: existing } = await supabase
-      .from('parent_phones')
-      .select('id')
-      .eq('phone', normalized)
-      .eq('student_id', studentId)
-      .maybeSingle();
-    if (!existing) {
-      await supabase.from('parent_phones').insert({ phone: normalized, student_id: studentId });
-    }
-  }
+  const { error } = await supabase.rpc('allocate_payment', {
+    p_payment: paymentId,
+    p_student: studentId,
+    p_method: method,
+    p_term: term,
+  });
+  fail(error);
 }
 
-/**
- * Records a cash payment taken at the bursar's office (no M-Pesa reference)
- * and immediately reconciles it against the given student using the same
- * allocation path as an M-Pesa match. Returns the new payment's id.
- */
+/** Records and allocates a cash payment in one step. Returns the new payment's id. */
 export async function recordCashPayment(
   studentId: string,
   amount: number,
-  allocations: AllocationLine[],
+  _allocations: AllocationLine[],
   term: string,
 ): Promise<string> {
-  const { data: payment, error } = await supabase
-    .from('payments')
-    .insert({
-      sender_phone: 'Cash',
-      amount,
-      account_ref: 'Cash payment at bursar office',
-      status: 'pending',
-    })
-    .select('id')
-    .single();
-  if (error || !payment) throw error ?? new Error('Unable to record cash payment');
-
-  await confirmMatch(payment.id, studentId, 'Cash', 'manual', term, allocations);
-  return payment.id as string;
+  const { data, error } = await supabase.rpc('record_cash_payment', {
+    p_student: studentId,
+    p_amount: amount,
+    p_term: term,
+  });
+  fail(error);
+  return data as string;
 }
 
 export async function nextReceiptNo(paymentId: string, studentId: string, totalAmount: number, issuedBy: string) {

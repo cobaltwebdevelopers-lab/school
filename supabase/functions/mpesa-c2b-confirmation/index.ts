@@ -68,7 +68,7 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return rejected(405, 'Method not allowed');
 
   // Safaricom can't send a Supabase token, so a shared secret in the URL is the gate.
-  if (WEBHOOK_SECRET && new URL(req.url).searchParams.get('secret') !== WEBHOOK_SECRET) {
+  if (!WEBHOOK_SECRET || new URL(req.url).searchParams.get('secret') !== WEBHOOK_SECRET) {
     return rejected(401, 'Unauthorized');
   }
 
@@ -122,134 +122,82 @@ Deno.serve(async (req) => {
     .select('id')
     .single();
 
-  if (insertError || !payment) {
-    // 23505 = duplicate TransID: Safaricom retried a callback we already handled.
-    if (insertError?.code === '23505') return accepted();
+  let paymentId: string | undefined = payment?.id;
+  if (insertError?.code === '23505') {
+    // Safaricom retry: finish the job if the first attempt stopped partway.
+    const { data: existing, error } = await supabase
+      .from('payments')
+      .select('id, status')
+      .eq('school_id', schoolId)
+      .eq('mpesa_ref', mpesaRef)
+      .maybeSingle();
+    if (error) return rejected(500, 'Could not check payment');
+    if (!existing || existing.status !== 'pending') return accepted();
+    paymentId = existing.id;
+  }
+  if (!paymentId) {
     console.error(`Failed to record payment ${mpesaRef}:`, insertError?.message);
     return rejected(500, 'Could not record payment');
   }
 
-  // 1. Known phone mapping (this school's only) — instant, high confidence.
+  // Phone numbers: all of this school's active children linked to the sender.
   const normalizedSender = normalizePhone(senderPhone);
-  let matchedStudentId: string | null = null;
-  let matchMethod: 'phone' | 'fuzzy' | null = null;
-
+  let phoneStudentIds: string[] = [];
   if (normalizedSender.length >= 9) {
-    const { data: phoneMatch } = await supabase
+    const { data, error } = await supabase
       .from('parent_phones')
       .select('student_id, students!inner(is_active)')
       .eq('school_id', schoolId)
       .eq('phone', normalizedSender)
-      .eq('students.is_active', true)
-      .limit(1)
-      .maybeSingle();
-    if (phoneMatch) {
-      matchedStudentId = phoneMatch.student_id;
+      .eq('students.is_active', true);
+    if (error) return rejected(500, 'Could not match payment');
+    phoneStudentIds = (data ?? []).map((p) => p.student_id);
+  }
+
+  // 1. The admission number typed by the parent comes first.
+  const candidates = extractAdmissionCandidates(accountRef);
+  let admissionIds: string[] = [];
+  if (candidates.length > 0) {
+    const { data, error } = await supabase
+      .from('students')
+      .select('id, admission_no')
+      .eq('school_id', schoolId)
+      .eq('is_active', true)
+      .in('admission_no', candidates.map((c) => c.admissionNo));
+    if (error) return rejected(500, 'Could not match payment');
+    const high = (data ?? []).filter((s) =>
+      candidates.some((c) => c.admissionNo === s.admission_no && c.confidence === 'high'),
+    );
+    admissionIds = (high.length > 0 ? high : data ?? []).map((s) => s.id);
+  }
+
+  let matchedStudentId: string | null = null;
+  let matchMethod: 'phone' | 'fuzzy' | null = null;
+  if (admissionIds.length === 1) {
+    matchedStudentId = admissionIds[0];
+    matchMethod = 'fuzzy';
+  } else {
+    // 2. Phone, only when it points to exactly one child.
+    const pool = admissionIds.length > 0 ? phoneStudentIds.filter((id) => admissionIds.includes(id)) : phoneStudentIds;
+    if (pool.length === 1) {
+      matchedStudentId = pool[0];
       matchMethod = 'phone';
     }
   }
 
-  // 2. Fuzzy admission-number extraction, only if the phone didn't resolve it.
-  if (!matchedStudentId) {
-    const candidates = extractAdmissionCandidates(accountRef);
-    if (candidates.length > 0) {
-      const { data: students } = await supabase
-        .from('students')
-        .select('id, admission_no')
-        .eq('school_id', schoolId)
-        .eq('is_active', true)
-        .in('admission_no', candidates.map((c) => c.admissionNo));
+  const { error: applyError } =
+    matchedStudentId && matchMethod
+      ? await supabase.rpc('allocate_payment', {
+          p_payment: paymentId,
+          p_student: matchedStudentId,
+          p_method: matchMethod,
+          p_term: term,
+        })
+      : await supabase.from('payments').update({ status: 'unmatched' }).eq('id', paymentId);
 
-      const matched = (students ?? []).map((s) => ({
-        student: s,
-        candidate: candidates.find((c) => c.admissionNo === s.admission_no)!,
-      }));
-
-      const highConfidence = matched.filter((m) => m.candidate.confidence === 'high');
-      const pool = highConfidence.length > 0 ? highConfidence : matched;
-      const uniqueStudentIds = new Set(pool.map((m) => m.student.id));
-
-      if (uniqueStudentIds.size === 1) {
-        matchedStudentId = pool[0].student.id;
-        matchMethod = 'fuzzy';
-      }
-      // Ambiguous (several different students) or none: leave for the bursar.
-    }
+  if (applyError) {
+    console.error(`Failed to apply payment ${mpesaRef}:`, applyError.message);
+    return rejected(500, 'Could not apply payment');
   }
-
-  if (!matchedStudentId || !matchMethod) {
-    await supabase.from('payments').update({ status: 'unmatched' }).eq('id', payment.id);
-    return accepted();
-  }
-
-  // Allocate across this school's fee tiers, priority order first.
-  const [{ data: feeTiers }, { data: balances }] = await Promise.all([
-    supabase.from('fee_tiers').select('id, priority').eq('school_id', schoolId).order('priority'),
-    supabase
-      .from('student_fee_balances')
-      .select('id, fee_tier_id, amount_due, amount_paid')
-      .eq('school_id', schoolId)
-      .eq('student_id', matchedStudentId)
-      .eq('term', term),
-  ]);
-
-  let remaining = amount;
-  const allocationRows: {
-    school_id: string;
-    payment_id: string;
-    student_id: string;
-    fee_tier_id: string;
-    term: string;
-    amount: number;
-  }[] = [];
-
-  for (const tier of feeTiers ?? []) {
-    if (remaining <= 0) break;
-    const balance = (balances ?? []).find((b) => b.fee_tier_id === tier.id);
-    if (!balance) continue;
-    const outstanding = Math.max(0, Number(balance.amount_due) - Number(balance.amount_paid));
-    if (outstanding <= 0) continue;
-    const toAllocate = Math.min(outstanding, remaining);
-    allocationRows.push({
-      school_id: schoolId,
-      payment_id: payment.id,
-      student_id: matchedStudentId,
-      fee_tier_id: tier.id,
-      term,
-      amount: toAllocate,
-    });
-    await supabase
-      .from('student_fee_balances')
-      .update({ amount_paid: Number(balance.amount_paid) + toAllocate })
-      .eq('id', balance.id)
-      .eq('school_id', schoolId);
-    remaining -= toAllocate;
-  }
-
-  if (allocationRows.length > 0) {
-    await supabase.from('payment_allocations').insert(allocationRows);
-  }
-
-  await supabase
-    .from('payments')
-    .update({ status: 'matched', matched_student_id: matchedStudentId, match_method: matchMethod })
-    .eq('id', payment.id);
-
-  // Remember this phone for this student so the next payment is instant.
-  if (normalizedSender.length >= 9) {
-    const { data: existingPhone } = await supabase
-      .from('parent_phones')
-      .select('id')
-      .eq('school_id', schoolId)
-      .eq('phone', normalizedSender)
-      .eq('student_id', matchedStudentId)
-      .maybeSingle();
-    if (!existingPhone) {
-      await supabase
-        .from('parent_phones')
-        .insert({ school_id: schoolId, phone: normalizedSender, student_id: matchedStudentId });
-    }
-  }
-
   return accepted();
 });
